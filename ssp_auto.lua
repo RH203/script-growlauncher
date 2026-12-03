@@ -11,6 +11,7 @@ local CONST = {
   SSP_ITEM_ID                  = 5706, -- Item ID Small Seed Pack
   DROP_STACK_TARGET            = 200,  -- Drop seed saat jumlah di backpack mencapai angka ini
   TILE_DROP_MAX_AMOUNT         = 4000, -- Batas kapasitas drop dalam 1 tile
+  VEND_MAX_STOCK               = 5000, -- Kapasitas maksimal stok Vending Machine (5k)
   DROP_STANDING_OFFSET_X       = 0,    -- 0 = TP tepat ke koordinat terekam; -1/1 = berdiri di samping tile
   AUTO_VEND_AFTER_SSP_DONE     = true, -- Otomatis jalankan Auto Vend setelah semua SSP terbuka
   AUTO_VEND_ON_NEAR_FULL_INV   = true, -- Auto masukin seed ke vend jika jenis item backpack hampir penuh
@@ -70,6 +71,7 @@ local GL = {
   sendPacketRaw = sendPacketRaw or SendPacketRaw,
   sendVariant   = sendVariant or SendVariant,
   addHook       = addHook or AddHook,
+  applyHook     = applyHook or ApplyHook,
   sleep         = sleep or Sleep,
   editValue     = editValue,
   editToggle    = editToggle,
@@ -171,6 +173,7 @@ local State = {
   vendDropIndex   = 1,
   fullVends       = {},
   blockedTiles    = {},
+  lastVendDialog  = nil,
   flags           = { tileFull = false, vendFull = false, serverWarn = false },
   lastPacketMs    = 0,
   burstCount      = 0,
@@ -393,6 +396,26 @@ function World.buildTileRange(sx, sy, ex, ey)
   return list
 end
 
+function World.getVendVolume(vx, vy)
+  if type(GL.getTile) == "function" then
+    local ok, t = pcall(GL.getTile, vx, vy)
+    if ok and type(t) == "table" and type(t.extra) == "table" then
+      return tonumber(t.extra.volume)
+    end
+  end
+  if type(GL.getTiles) == "function" then
+    local ok, tiles = pcall(GL.getTiles)
+    if ok and type(tiles) == "table" then
+      for _, t in pairs(tiles) do
+        if type(t) == "table" and t.x == vx and t.y == vy and type(t.extra) == "table" then
+          return tonumber(t.extra.volume)
+        end
+      end
+    end
+  end
+  return nil
+end
+
 function World.scanWorldVends()
   local byItem = {}
   if type(GL.getTiles) ~= "function" then
@@ -490,6 +513,32 @@ function Actions.dropSeedStack(seedId, amount)
   return false
 end
 
+local function parseVendDialog(text)
+  local xKey, yKey = "tilex", "tiley"
+  if text:find("embed_data|tilex|", 1, true) then
+    xKey, yKey = "tilex", "tiley"
+  elseif text:find("embed_data|nx|", 1, true) then
+    xKey, yKey = "nx", "ny"
+  elseif text:find("embed_data|x|", 1, true) then
+    xKey, yKey = "x", "y"
+  end
+
+  local stockNum = nil
+  local rawCount = text:match("[Cc]ontains[^%d]*([%d,]+)")
+    or text:match("[Cc]urrent [Ss]tock[^%d]*([%d,]+)")
+    or text:match("[Ss]tock[^%d]*([%d,]+)")
+  if rawCount then
+    stockNum = tonumber((rawCount:gsub(",", "")))
+  end
+  return { xKey = xKey, yKey = yKey, stock = stockNum }
+end
+
+local function sendVendAddStock(vx, vy, xKey, yKey)
+  return Pacer.sendPacket(2,
+    "action|dialog_return\ndialog_name|vend_edit\n" .. xKey .. "|" .. vx .. "|\n" .. yKey .. "|" .. vy .. "|\nbuttonClicked|addstock\n"
+  )
+end
+
 function Actions.insertSeedToVend(vx, vy, seedId)
   local before = Actions.invCount(seedId)
   if before <= 0 then return false, false end
@@ -501,6 +550,15 @@ function Actions.insertSeedToVend(vx, vy, seedId)
   Pacer.sleepSlice(State.cfg.tp_vend_ms)
   if not State.active then return false, false end
 
+  -- Cek langsung kapasitas vend (maks 5000) dari TileExtra.volume sebelum wrench
+  local preVol = World.getVendVolume(vx, vy)
+  if preVol ~= nil and preVol >= CONST.VEND_MAX_STOCK then
+    logDebug("VEND", "Vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") sudah penuh (volume=" .. preVol .. "/" .. CONST.VEND_MAX_STOCK .. ")")
+    return false, true
+  end
+
+  State.lastVendDialog = nil
+  State.flags.vendFull = false
   if not Pacer.sendPacketRaw(false, {
     type = 3, value = 32, px = vx, py = vy, x = vx * 32, y = vy * 32,
   }) then
@@ -509,22 +567,52 @@ function Actions.insertSeedToVend(vx, vy, seedId)
   Pacer.sleepSlice(CONST.DELAY_VEND_WRENCH_MS)
   if not State.active then return false, false end
 
-  State.flags.vendFull = false
-  if not Pacer.sendPacket(2,
-    "action|dialog_return\ndialog_name|vend_edit\nx|" .. vx .. "|\ny|" .. vy .. "|\nbuttonClicked|addstock\n"
-  ) then
+  local dlg = State.lastVendDialog
+  if dlg and dlg.stock ~= nil and dlg.stock >= CONST.VEND_MAX_STOCK then
+    logDebug("VEND", "Dialog vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") penuh (stock=" .. dlg.stock .. "/" .. CONST.VEND_MAX_STOCK .. ")")
+    return false, true
+  end
+  if State.flags.vendFull then
+    return false, true
+  end
+
+  local xKey = (dlg and dlg.xKey) or "tilex"
+  local yKey = (dlg and dlg.yKey) or "tiley"
+  if not sendVendAddStock(vx, vy, xKey, yKey) then
     return false, false
   end
   Pacer.sleepSlice(State.cfg.insert_vend_ms)
   if not State.active then return false, false end
 
   local after = Actions.invCount(seedId)
-  if after < before then
-    logDebug("VEND", "Seed #" .. seedId .. " masuk vend (" .. (vx + 1) .. "," .. (vy + 1) .. "): " .. before .. " -> " .. after)
-    return true, State.flags.vendFull
+  -- Fallback jika dialog tidak tertangkap dan server memakai key x/y bukan tilex/tiley
+  if after >= before and not dlg and xKey == "tilex" and not State.flags.vendFull then
+    logDebug("VEND", "Retry addstock vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") pakai key x|y")
+    if not sendVendAddStock(vx, vy, "x", "y") then
+      return false, false
+    end
+    Pacer.sleepSlice(State.cfg.insert_vend_ms)
+    if not State.active then return false, false end
+    after = Actions.invCount(seedId)
   end
-  logWarn("VEND", "Seed #" .. seedId .. " tidak masuk di vend (" .. (vx + 1) .. "," .. (vy + 1) .. "), before=" .. before .. ", after=" .. after .. ", vendFullFlag=" .. tostring(State.flags.vendFull))
-  return false, true
+
+  local postVol = World.getVendVolume(vx, vy)
+  if after < before then
+    local nowFull = State.flags.vendFull
+      or (postVol ~= nil and postVol >= CONST.VEND_MAX_STOCK)
+      or (after > 0)
+    logDebug("VEND", "Seed #" .. seedId .. " masuk vend (" .. (vx + 1) .. "," .. (vy + 1) .. "): " .. before .. " -> " .. after .. " (vol=" .. tostring(postVol) .. ")")
+    return true, nowFull
+  end
+
+  local isFullNow = State.flags.vendFull or (postVol ~= nil and postVol >= CONST.VEND_MAX_STOCK)
+  if isFullNow then
+    logDebug("VEND", "Vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") terkonfirmasi penuh (vol=" .. tostring(postVol) .. ")")
+    return false, true
+  end
+
+  logErr("VEND", "Gagal masukin seed #" .. seedId .. " ke vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") padahal belum penuh (vol=" .. tostring(postVol) .. ", before=" .. before .. ", after=" .. after .. ", dialog=" .. tostring(dlg ~= nil) .. ")")
+  return false, false
 end
 
 -- ============================================================================
@@ -729,6 +817,7 @@ local function resetSessionState(mode)
   State.vendDropIndex = 1
   State.fullVends = {}
   State.blockedTiles = {}
+  State.lastVendDialog = nil
   State.flags = { tileFull = false, vendFull = false, serverWarn = false }
   State.lastPacketMs = 0
   State.burstCount = 0
@@ -1103,8 +1192,16 @@ local function onVariant(var)
   local v1, v2 = var.v1, var.v2
   if type(v2) ~= "string" then return false end
 
-  if v1 == "OnDialogRequest" and (v2:find("drop_item", 1, true) or v2:find("vend_edit", 1, true)) then
-    return true
+  if v1 == "OnDialogRequest" then
+    if v2:find("vend_edit", 1, true) then
+      State.lastVendDialog = parseVendDialog(v2)
+      local low = v2:lower()
+      if matchesAny(low, PATTERNS.vendFull) then State.flags.vendFull = true end
+      return true
+    end
+    if v2:find("drop_item", 1, true) then
+      return true
+    end
   end
 
   if (v1 == "OnConsoleMessage" or v1 == "OnTextOverlay" or v1 == "OnDialogRequest")
@@ -1158,6 +1255,7 @@ if hasRequiredApi() then
     logDebug("HOOK", "Hook 'onvariant' terdaftar")
   else
     logErr("HOOK", "Gagal daftar hook 'onvariant': " .. tostring(errVar))
+    OnVariant = onVariant
   end
 
   local okVal, errVal = pcall(GL.addHook, UI.onValue, "onvalue")
@@ -1165,9 +1263,18 @@ if hasRequiredApi() then
     logDebug("HOOK", "Hook 'onvalue' terdaftar")
   else
     logWarn("HOOK", "Gagal daftar hook 'onvalue' (" .. tostring(errVal) .. "), fallback ke global OnValue")
+    OnValue = UI.onValue
+    onValue = UI.onValue
   end
 
-  OnValue = UI.onValue
-  onValue = UI.onValue
+  if type(GL.applyHook) == "function" then
+    local okApply, errApply = pcall(GL.applyHook)
+    if okApply then
+      logDebug("HOOK", "applyHook() dipanggil")
+    else
+      logWarn("HOOK", "applyHook() error: " .. tostring(errApply))
+    end
+  end
+
   UI.register()
 end

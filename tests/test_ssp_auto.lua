@@ -216,14 +216,14 @@ local function test_auto_vend_restock()
     { itemid = 5, amount = 3950, posX = 15 * 32, posY = 25 * 32 },
   }
   env.tiles = {
-    { x = 20, y = 30, fg = 2978, collidable = false, extra = { vend_item = 3 } },
-    { x = 22, y = 30, fg = 2978, collidable = false, extra = { vend_item = 5 } },
-    { x = 25, y = 30, fg = 2978, collidable = false, extra = { vend_item = 999 } },
+    { x = 20, y = 30, fg = 2978, collidable = false, extra = { vend_item = 3, volume = 1200 } },
+    { x = 22, y = 30, fg = 2978, collidable = false, extra = { vend_item = 5, volume = 5000 } },
+    { x = 25, y = 30, fg = 2978, collidable = false, extra = { vend_item = 999, volume = 0 } },
   }
   env.inventory = {
     { id = 5706, amount = 10 }, -- SSP pack must be skipped
-    { id = 3, amount = 45 },    -- matching vend (20,30)
-    { id = 5, amount = 120 },   -- matching vend (22,30), will report full -> must drop 120 at tile [1] (15,25)
+    { id = 3, amount = 45 },    -- matching vend (20,30), volume 1200 < 5000 -> insert via tilex|tiley
+    { id = 5, amount = 120 },   -- matching vend (22,30), volume 5000 -> detected full before wrench, drop 120 at [1] (15,25)
     { id = 7, amount = 30 },    -- no vend in world
   }
 
@@ -235,13 +235,11 @@ local function test_auto_vend_restock()
   end
   env.onSendPacketHook = function(_, pkt)
     if pkt:find("dialog_name|vend_edit", 1, true) and pkt:find("buttonClicked|addstock", 1, true) then
-      local vx = tonumber(pkt:match("x|(%d+)"))
-      local vy = tonumber(pkt:match("y|(%d+)"))
-      table.insert(stocked, { x = vx, y = vy })
+      local vx = tonumber(pkt:match("tilex|(%d+)") or pkt:match("x|(%d+)"))
+      local vy = tonumber(pkt:match("tiley|(%d+)") or pkt:match("y|(%d+)"))
+      table.insert(stocked, { x = vx, y = vy, hasTileX = pkt:find("tilex|", 1, true) ~= nil })
       if vx == 20 then
         env.inventory[2].amount = 0
-      elseif vx == 22 then
-        env.hooks["onvariant"]({ v1 = "OnTextOverlay", v2 = "This vending machine is full!" })
       end
     elseif pkt:find("dialog_name|drop_item", 1, true) then
       local itemID = tonumber(pkt:match("itemID|(%d+)"))
@@ -256,9 +254,10 @@ local function test_auto_vend_restock()
   m.Runner.resetForTest()
   local inserted = m.Runner.restockMatchingVends()
   assert_eq(inserted, 1, "one seed type restocked")
-  assert_eq(#wrenched, 2, "wrenched both matching vends")
-  assert_eq(#stocked, 2, "sent addstock to both matching vends")
-  assert_eq(#overflowDrops, 1, "dropped overflow seed when vend full")
+  assert_eq(#wrenched, 1, "only non-full vend (20,30) wrenched; 5k vend (22,30) detected full from volume")
+  assert_eq(#stocked, 1, "sent addstock only to non-full vend (20,30)")
+  assert_true(stocked[1].hasTileX, "uses tilex|tiley format by default")
+  assert_eq(#overflowDrops, 1, "dropped overflow seed when vend volume == 5000")
   assert_eq(overflowDrops[1].id, 5, "overflow dropped seed id=5")
   assert_eq(overflowDrops[1].count, 120, "overflow dropped seed count=120")
   assert_eq(overflowDrops[1].x, 15, "advanced past full tile [0] to [1] x=15")
@@ -271,6 +270,23 @@ local function test_auto_vend_restock()
   stocked = {}
   m.Runner.restockMatchingVends()
   assert_eq(#stocked, 0, "full vend skipped")
+
+  -- Case: non-full vend (volume=100) fails to accept seed -> must NOT mark full or drop seeds
+  local envErr, mErr = setupMockEnv()
+  envErr.tiles = {
+    { x = 18, y = 22, fg = 2978, collidable = false, extra = { vend_item = 3, volume = 100 } },
+  }
+  envErr.inventory = { { id = 3, amount = 40 } }
+  local droppedOnErr = false
+  envErr.onSendPacketHook = function(_, pkt)
+    if pkt:find("dialog_name|drop_item", 1, true) then droppedOnErr = true end
+  end
+  mErr.Runner.resetForTest()
+  local insErr = mErr.Runner.restockMatchingVends()
+  assert_eq(insErr, 0, "0 inserted when addstock fails")
+  assert_eq(mErr.State.fullVends["18,22"], nil, "non-full vend (vol=100) must NOT be marked full")
+  assert_eq(droppedOnErr, false, "must NOT drop seed when vend is not full")
+  assert_eq(envErr.inventory[1].amount, 40, "seed kept in inventory on non-full error")
   print("PASS: test_auto_vend_restock")
 end
 
