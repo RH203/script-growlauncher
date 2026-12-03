@@ -112,8 +112,12 @@ local function setupMockEnv()
   _G.editValue = function(k, v) env.uiEdits[k] = v end
   _G.editToggle = function(k, v) env.uiEdits[k] = v end
   _G.addCategory = function() end
-  _G.addIntoModule = function(json, cat) table.insert(env.addedModules, { json = json, cat = cat }) end
+  _G.addIntoModule = function(json, cat)
+    if env.onAddIntoModule then env.onAddIntoModule(json, cat) end
+    table.insert(env.addedModules, { json = json, cat = cat })
+  end
   _G.runCoroutine = function(fn)
+    if env.onRunCoroutine then return env.onRunCoroutine(fn) end
     env.coroutineCount = env.coroutineCount + 1
     local co = coroutine.create(fn)
     local ok, err = coroutine.resume(co)
@@ -368,9 +372,52 @@ local function test_end_to_end_ssp_and_vend()
   print("PASS: test_end_to_end_ssp_and_vend")
 end
 
+-- TEST 6: Diagnostic error logs for UI registration, json fallback, and coroutine failure
+local function test_diagnostic_logs()
+  local env, m = setupMockEnv()
+
+  -- Simulate UserInterface missing -> fallback to json.encode (dot syntax)
+  _G.UserInterface = nil
+  package.loaded["UserInterface"] = nil
+  package.loaded["json"] = {
+    encode = function(tbl)
+      assert_true(type(tbl) == "table" and tbl.sub_name == "Auto SSP", "json.encode called with dot syntax")
+      return '{"sub_name":"Auto SSP"}'
+    end
+  }
+  assert_true(m.UI.register(), "UI.register succeeds via json fallback")
+  local sawUiOk = false
+  for _, line in ipairs(env.logs) do
+    if line:find("[UI]", 1, true) and line:find("source=json", 1, true) then sawUiOk = true end
+  end
+  assert_true(sawUiOk, "logs clear UI registration source=json")
+
+  -- Simulate addIntoModule error -> clear [ERR:UI] log
+  local env2, m2 = setupMockEnv()
+  env2.onAddIntoModule = function() error("invalid icon Inventory") end
+  assert_eq(m2.UI.register(), false, "UI.register returns false when addIntoModule throws")
+  local sawAddErr = false
+  for _, line in ipairs(env2.logs) do
+    if line:find("[ERR:UI]", 1, true) and line:find("addIntoModule gagal", 1, true) then sawAddErr = true end
+  end
+  assert_true(sawAddErr, "logs clear [ERR:UI] addIntoModule error")
+
+  -- Simulate runCoroutine error -> resets State.workerBusy and logs [ERR:RUNNER]
+  env2.onRunCoroutine = function() error("coroutine boom") end
+  m2.UI.onValue(0, "ssp_start", true)
+  assert_eq(m2.State.workerBusy, false, "workerBusy reset on runCoroutine failure")
+  local sawRunErr = false
+  for _, line in ipairs(env2.logs) do
+    if line:find("[ERR:RUNNER]", 1, true) and line:find("coroutine boom", 1, true) then sawRunErr = true end
+  end
+  assert_true(sawRunErr, "logs clear [ERR:RUNNER] message")
+  print("PASS: test_diagnostic_logs")
+end
+
 test_tile_range_builder()
 test_drop_200_advance_on_full()
 test_auto_vend_restock()
 test_ui_pacing_and_guards()
 test_end_to_end_ssp_and_vend()
+test_diagnostic_logs()
 print("ALL TESTS PASSED")

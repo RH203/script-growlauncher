@@ -43,6 +43,7 @@ local CONST = {
   MAX_LAG_RETRIES              = 3,    -- Batas jeda lag beruntun sebelum stop aman
   DISCONNECT_TIMEOUT_MS        = 10000,-- Stop aman jika GetLocal() nil selama durasi ini
   MAX_TILE_DROP_FAILS          = 2,    -- Gagal drop N kali pada 1 tile -> anggap penuh & lanjut tile berikutnya
+  DEBUG_LOG                    = true, -- Tampilkan log debug detail di Console GrowLauncher
 }
 
 local PATTERNS = {
@@ -86,25 +87,61 @@ local function clampInt(val, lo, hi, fallback)
   return n
 end
 
+local function logConsole(colorCode, tag, msg)
+  if type(GL.log) == "function" then
+    GL.log("`c[SSP Auto]" .. colorCode .. "[" .. tag .. "] `o" .. tostring(msg))
+  end
+end
+
+local function logDebug(tag, msg)
+  if CONST.DEBUG_LOG then logConsole("`7", tag, msg) end
+end
+
+local function logWarn(tag, msg)
+  logConsole("`e", "WARN:" .. tag, msg)
+end
+
+local function logErr(tag, msg)
+  logConsole("`4", "ERR:" .. tag, msg)
+end
+
 -- ============================================================================
 -- 3. PENYIMPANAN PREFERENCES & STATE RUNTIME (TERBATAS / ANTI MEMORY LEAK)
 -- ============================================================================
 local ConfigStore = {}
 do
   local okMod, prefsMod = pcall(require, "preferences")
-  local store = okMod and prefsMod and select(2, pcall(function() return prefsMod:new("ssp_auto_config.json") end)) or nil
+  local store = nil
+  if okMod and prefsMod then
+    local okNew, inst = pcall(function() return prefsMod:new("ssp_auto_config.json") end)
+    if okNew and inst then
+      store = inst
+    else
+      logWarn("PREFS", "Gagal buat instance ssp_auto_config.json: " .. tostring(inst))
+    end
+  else
+    logWarn("PREFS", "Modul preferences tidak tersedia: " .. tostring(prefsMod))
+  end
   local dirty, lastFlushSec = false, 0
 
   function ConfigStore.get(key, defaultVal)
     if not store then return defaultVal end
     local ok, v = pcall(function() return store:get(key, defaultVal) end)
-    return (ok and v ~= nil) and v or defaultVal
+    if not ok then
+      logWarn("PREFS", "Gagal baca key '" .. tostring(key) .. "': " .. tostring(v))
+      return defaultVal
+    end
+    return (v ~= nil) and v or defaultVal
   end
 
   function ConfigStore.set(key, val)
     if store then
-      pcall(function() store:set(key, val) end)
-      dirty = true
+      local ok, err = pcall(function() store:set(key, val) end)
+      if not ok then
+        logWarn("PREFS", "Gagal set key '" .. tostring(key) .. "': " .. tostring(err))
+      else
+        dirty = true
+      end
     end
   end
 
@@ -112,9 +149,13 @@ do
     if not store or not dirty then return end
     local now = (os and os.time) and os.time() or 0
     if force or (now - lastFlushSec >= 1) then
-      pcall(function() store:save() end)
-      dirty = false
-      lastFlushSec = now
+      local ok, err = pcall(function() store:save() end)
+      if not ok then
+        logWarn("PREFS", "Gagal save ssp_auto_config.json: " .. tostring(err))
+      else
+        dirty = false
+        lastFlushSec = now
+      end
     end
   end
 end
@@ -267,16 +308,23 @@ function World.teleportTo(tx, ty)
   if not State.active then return false end
   if World.isAtTile(tx, ty) then return true end
   for attempt = 1, 2 do
-    if pcall(GL.findPath, tx, ty) then
+    local ok, res = pcall(GL.findPath, tx, ty)
+    if ok then
       for _ = 1, 25 do
         if World.isAtTile(tx, ty) then return true end
         Pacer.sleepSlice(100)
         if not State.active then return false end
       end
+    else
+      logErr("TP", "FindPath(" .. (tx + 1) .. "," .. (ty + 1) .. ") error: " .. tostring(res))
     end
     if attempt == 1 then Pacer.sleepSlice(600) end
   end
-  return World.isAtTile(tx, ty)
+  if not World.isAtTile(tx, ty) then
+    logWarn("TP", "Gagal TP ke tile (" .. (tx + 1) .. "," .. (ty + 1) .. ")")
+    return false
+  end
+  return true
 end
 
 function World.isTileWalkable(tx, ty)
@@ -299,7 +347,10 @@ end
 
 function World.getTileDroppedAmount(tx, ty)
   local ok, objs = pcall(GL.getObjectList)
-  if not ok or type(objs) ~= "table" then return 0, false end
+  if not ok or type(objs) ~= "table" then
+    if not ok then logErr("WORLD", "getObjectList error: " .. tostring(objs)) end
+    return 0, false
+  end
   local total = 0
   for _, o in pairs(objs) do
     local ox = o.posX or (o.pos and o.pos.x)
@@ -344,19 +395,30 @@ end
 
 function World.scanWorldVends()
   local byItem = {}
-  if type(GL.getTiles) ~= "function" then return byItem end
+  if type(GL.getTiles) ~= "function" then
+    logErr("VEND", "API getTiles tidak tersedia (type=" .. type(GL.getTiles) .. ")")
+    return byItem
+  end
   local ok, tiles = pcall(GL.getTiles)
-  if not ok or type(tiles) ~= "table" then return byItem end
+  if not ok or type(tiles) ~= "table" then
+    logErr("VEND", "getTiles gagal/bukan table: " .. tostring(tiles))
+    return byItem
+  end
+  local kindCount = 0
   for _, t in pairs(tiles) do
     if type(t) == "table" and type(t.extra) == "table" then
       local vendItem = tonumber(t.extra.vend_item)
       if vendItem and vendItem > 0 and t.x ~= nil and t.y ~= nil then
-        if not byItem[vendItem] then byItem[vendItem] = {} end
+        if not byItem[vendItem] then
+          byItem[vendItem] = {}
+          kindCount = kindCount + 1
+        end
         local list = byItem[vendItem]
         list[#list + 1] = { x = tonumber(t.x), y = tonumber(t.y) }
       end
     end
   end
+  logDebug("VEND", "Scan vend selesai: " .. kindCount .. " jenis item vend ditemukan")
   return byItem
 end
 
@@ -422,14 +484,20 @@ function Actions.dropSeedStack(seedId, amount)
     return false
   end
   Pacer.sleepSlice(State.cfg.drop_ms)
-  return State.active and Actions.invCount(seedId) < before
+  local after = Actions.invCount(seedId)
+  if State.active and after < before then return true end
+  logDebug("DROP", "Seed #" .. seedId .. " x" .. amount .. " belum berkurang (before=" .. before .. ", after=" .. after .. ", tileFull=" .. tostring(State.flags.tileFull) .. ")")
+  return false
 end
 
 function Actions.insertSeedToVend(vx, vy, seedId)
   local before = Actions.invCount(seedId)
   if before <= 0 then return false, false end
 
-  if not World.teleportTo(vx, vy) then return false, false end
+  if not World.teleportTo(vx, vy) then
+    logWarn("VEND", "Gagal TP ke vend (" .. (vx + 1) .. "," .. (vy + 1) .. ") untuk seed #" .. seedId)
+    return false, false
+  end
   Pacer.sleepSlice(State.cfg.tp_vend_ms)
   if not State.active then return false, false end
 
@@ -450,9 +518,12 @@ function Actions.insertSeedToVend(vx, vy, seedId)
   Pacer.sleepSlice(State.cfg.insert_vend_ms)
   if not State.active then return false, false end
 
-  if Actions.invCount(seedId) < before then
+  local after = Actions.invCount(seedId)
+  if after < before then
+    logDebug("VEND", "Seed #" .. seedId .. " masuk vend (" .. (vx + 1) .. "," .. (vy + 1) .. "): " .. before .. " -> " .. after)
     return true, State.flags.vendFull
   end
+  logWarn("VEND", "Seed #" .. seedId .. " tidak masuk di vend (" .. (vx + 1) .. "," .. (vy + 1) .. "), before=" .. before .. ", after=" .. after .. ", vendFullFlag=" .. tostring(State.flags.vendFull))
   return false, true
 end
 
@@ -677,7 +748,10 @@ function Runner.resetForTest()
 end
 
 function Runner.start(mode)
-  if State.workerBusy then return end
+  if State.workerBusy then
+    logWarn("RUNNER", "Worker masih berjalan (mode=" .. tostring(State.mode) .. "), klik start(" .. tostring(mode) .. ") diabaikan")
+    return
+  end
   State.workerBusy = true
   resetSessionState(mode)
 
@@ -703,7 +777,8 @@ function Runner.start(mode)
     if ok then
       notify("`2" .. tostring(State.stopReason or "Dihentikan"))
     else
-      notify("`4Error: `o" .. tostring(err))
+      logErr("WORKER", tostring(err))
+      notify("`4Error Worker: `o" .. tostring(err))
     end
 
     if type(GL.editToggle) == "function" then
@@ -713,14 +788,21 @@ function Runner.start(mode)
   end
 
   if type(GL.runCoroutine) == "function" then
-    pcall(GL.runCoroutine, executeWorker)
+    local okLaunch, launchErr = pcall(GL.runCoroutine, executeWorker)
+    if not okLaunch then
+      State.active = false
+      State.workerBusy = false
+      logErr("RUNNER", "runCoroutine gagal: " .. tostring(launchErr))
+      notify("`4Error runCoroutine: `o" .. tostring(launchErr))
+    end
   else
     local co = coroutine.create(executeWorker)
     local ok, err = coroutine.resume(co)
     if not ok then
       State.active = false
       State.workerBusy = false
-      notify("`4Error: `o" .. tostring(err))
+      logErr("RUNNER", "coroutine.resume gagal: " .. tostring(err))
+      notify("`4Error Coroutine: `o" .. tostring(err))
     end
   end
 end
@@ -803,7 +885,7 @@ local function restoreDefaultDelays()
   notify("`2Delay dikembalikan ke nilai default konstanta")
 end
 
-function UI.onValue(_, name, val)
+local function handleUIEvent(name, val)
   local key = tostring(name or "")
   if key == "ssp_start" then
     if val == true then
@@ -832,10 +914,14 @@ function UI.onValue(_, name, val)
     State.cfg[dSpec.field] = n
     ConfigStore.set(dSpec.field, n)
     ConfigStore.flush(false)
+    logDebug("UI", "Update delay " .. dSpec.field .. " = " .. n .. "ms")
     return
   end
 
-  if State.active or State.workerBusy then return end
+  if State.active or State.workerBusy then
+    logWarn("UI", "Input '" .. key .. "' diabaikan karena script sedang aktif")
+    return
+  end
 
   if key == "ssp_rec_start" then
     recordCurrentTile("start")
@@ -856,76 +942,152 @@ function UI.onValue(_, name, val)
   end
 end
 
+function UI.onValue(_, name, val)
+  local ok, err = pcall(handleUIEvent, name, val)
+  if not ok then
+    logErr("UI", "OnValue('" .. tostring(name) .. "', '" .. tostring(val) .. "') error: " .. tostring(err))
+    notify("`4UI Error: `o" .. tostring(err))
+  end
+end
+
+local function encodeMenuWithJsonModule()
+  local okJson, jsonMod = pcall(require, "json")
+  if not okJson or not jsonMod then
+    return nil, "require('json') gagal: " .. tostring(jsonMod)
+  end
+  if type(jsonMod.encode) ~= "function" then
+    return nil, "json.encode bukan function (type=" .. type(jsonMod.encode) .. ")"
+  end
+  local payloadTbl = {
+    sub_name = "Auto SSP",
+    icon = "Inventory",
+    menu = {
+      { type = "label", text = "AUTO SSP & VEND" },
+      { type = "toggle_button", text = "START / STOP AUTO SSP",  default = false, alias = "ssp_start" },
+      { type = "toggle_button", text = "START / STOP AUTO VEND", default = false, alias = "ssp_vend_start" },
+      { type = "divider" },
+      { type = "button", text = "Record Start (Posisi Sekarang)", alias = "ssp_rec_start" },
+      { type = "input_int", text = "Start X", default = tostring(State.cfg.start_x), alias = "ssp_start_x" },
+      { type = "input_int", text = "Start Y", default = tostring(State.cfg.start_y), alias = "ssp_start_y" },
+      { type = "button", text = "Record End (Posisi Sekarang)", alias = "ssp_rec_end" },
+      { type = "input_int", text = "End X", default = tostring(State.cfg.end_x), alias = "ssp_end_x" },
+      { type = "input_int", text = "End Y", default = tostring(State.cfg.end_y), alias = "ssp_end_y" },
+      { type = "divider" },
+      { type = "button", text = "Record Vend Drop Start (Posisi Sekarang)", alias = "ssp_rec_vend_drop_start" },
+      { type = "input_int", text = "Vend Drop Start X", default = tostring(State.cfg.vend_drop_start_x), alias = "ssp_vend_drop_start_x" },
+      { type = "input_int", text = "Vend Drop Start Y", default = tostring(State.cfg.vend_drop_start_y), alias = "ssp_vend_drop_start_y" },
+      { type = "button", text = "Record Vend Drop End (Posisi Sekarang)", alias = "ssp_rec_vend_drop_end" },
+      { type = "input_int", text = "Vend Drop End X", default = tostring(State.cfg.vend_drop_end_x), alias = "ssp_vend_drop_end_x" },
+      { type = "input_int", text = "Vend Drop End Y", default = tostring(State.cfg.vend_drop_end_y), alias = "ssp_vend_drop_end_y" },
+      { type = "divider" },
+      { type = "input_int", text = "Delay Buka SSP (ms)",         default = tostring(State.cfg.consume_ms),     alias = "ssp_consume_ms" },
+      { type = "input_int", text = "Delay TP Tile Drop (ms)",     default = tostring(State.cfg.tp_drop_ms),     alias = "ssp_tp_drop_ms" },
+      { type = "input_int", text = "Delay Drop 200 Seed (ms)",    default = tostring(State.cfg.drop_ms),        alias = "ssp_drop_ms" },
+      { type = "input_int", text = "Delay Pindah Tile Penuh (ms)",default = tostring(State.cfg.switch_tile_ms), alias = "ssp_switch_tile_ms" },
+      { type = "input_int", text = "Delay TP ke Vend (ms)",       default = tostring(State.cfg.tp_vend_ms),     alias = "ssp_tp_vend_ms" },
+      { type = "input_int", text = "Delay Masukin Seed Vend (ms)",default = tostring(State.cfg.insert_vend_ms), alias = "ssp_insert_vend_ms" },
+      { type = "input_int", text = "Delay Cek Seed Berikut (ms)", default = tostring(State.cfg.next_seed_ms),   alias = "ssp_next_seed_ms" },
+      { type = "button", text = "Reset Delay ke Default", alias = "ssp_reset_delays" },
+    },
+  }
+  local okEnc, encoded = pcall(jsonMod.encode, payloadTbl)
+  if not okEnc or type(encoded) ~= "string" or #encoded == 0 then
+    local okMethod, encodedMethod = pcall(function() return jsonMod:encode(payloadTbl) end)
+    if okMethod and type(encodedMethod) == "string" and #encodedMethod > 0 then
+      return encodedMethod, nil
+    end
+    return nil, "json.encode gagal (dot=" .. tostring(encoded) .. ", colon=" .. tostring(encodedMethod) .. ")"
+  end
+  return encoded, nil
+end
+
 function UI.register()
   if type(GL.addCategory) ~= "function" or type(GL.addIntoModule) ~= "function" then
-    notify("`4API addCategory/addIntoModule tidak tersedia.")
+    local msg = "API addCategory/addIntoModule tidak tersedia (addCategory=" .. type(GL.addCategory) .. ", addIntoModule=" .. type(GL.addIntoModule) .. ")"
+    logErr("UI", msg)
+    notify("`4" .. msg)
     return false
   end
 
-  local jsonPayload
+  if type(UserInterface) ~= "table" then
+    local okReq, reqRes = pcall(require, "UserInterface")
+    if okReq and type(reqRes) == "table" then
+      UserInterface = reqRes
+      logDebug("UI", "UserInterface dimuat lewat require('UserInterface')")
+    else
+      logDebug("UI", "Global UserInterface tidak ada (type=" .. type(UserInterface) .. "), require('UserInterface'): " .. tostring(reqRes))
+    end
+  end
+
+  local jsonPayload, uiSource = nil, "unknown"
   if type(UserInterface) == "table" and type(UserInterface.new) == "function" then
-    local ui = UserInterface.new("Auto SSP", "Inventory")
-    ui:addLabelApp("Auto SSP & Vend", "Inventory")
-    ui:addToggleButton("START / STOP AUTO SSP", false, "ssp_start")
-    ui:addToggleButton("START / STOP AUTO VEND", false, "ssp_vend_start")
-    ui:addDivider()
-    ui:addLabel("Rekam Tile Drop Start & End (1-100 / 1-60)")
-    ui:addButton("Record Start (Posisi Sekarang)", "ssp_rec_start")
-    ui:addInputInt("Start X", tostring(State.cfg.start_x), "X1", "1 - 100", "Place", "ssp_start_x")
-    ui:addInputInt("Start Y", tostring(State.cfg.start_y), "Y1", "1 - 60",  "Place", "ssp_start_y")
-    ui:addButton("Record End (Posisi Sekarang)", "ssp_rec_end")
-    ui:addInputInt("End X",   tostring(State.cfg.end_x),   "X2", "1 - 100", "Place", "ssp_end_x")
-    ui:addInputInt("End Y",   tostring(State.cfg.end_y),   "Y2", "1 - 60",  "Place", "ssp_end_y")
-    ui:addDivider()
-    ui:addLabel("Rekam Tile Drop Saat Vend Full (1-100 / 1-60)")
-    ui:addButton("Record Vend Drop Start (Posisi Sekarang)", "ssp_rec_vend_drop_start")
-    ui:addInputInt("Vend Drop Start X", tostring(State.cfg.vend_drop_start_x), "VX1", "1 - 100", "Place", "ssp_vend_drop_start_x")
-    ui:addInputInt("Vend Drop Start Y", tostring(State.cfg.vend_drop_start_y), "VY1", "1 - 60",  "Place", "ssp_vend_drop_start_y")
-    ui:addButton("Record Vend Drop End (Posisi Sekarang)", "ssp_rec_vend_drop_end")
-    ui:addInputInt("Vend Drop End X",   tostring(State.cfg.vend_drop_end_x),   "VX2", "1 - 100", "Place", "ssp_vend_drop_end_x")
-    ui:addInputInt("Vend Drop End Y",   tostring(State.cfg.vend_drop_end_y),   "VY2", "1 - 60",  "Place", "ssp_vend_drop_end_y")
-    ui:addDivider()
-    ui:addLabel("Setting Delay (ms)")
-    ui:addInputInt("Delay Buka SSP (ms)",         tostring(State.cfg.consume_ms),     "ms", tostring(CONST.DELAY_CONSUME_SSP_MS),     "Timer", "ssp_consume_ms")
-    ui:addInputInt("Delay TP Tile Drop (ms)",     tostring(State.cfg.tp_drop_ms),     "ms", tostring(CONST.DELAY_AFTER_TP_DROP_MS),   "Timer", "ssp_tp_drop_ms")
-    ui:addInputInt("Delay Drop 200 Seed (ms)",    tostring(State.cfg.drop_ms),        "ms", tostring(CONST.DELAY_AFTER_DROP_SEED_MS), "Timer", "ssp_drop_ms")
-    ui:addInputInt("Delay Pindah Tile Penuh (ms)",tostring(State.cfg.switch_tile_ms), "ms", tostring(CONST.DELAY_SWITCH_FULL_TILE_MS),"Timer", "ssp_switch_tile_ms")
-    ui:addInputInt("Delay TP ke Vend (ms)",       tostring(State.cfg.tp_vend_ms),     "ms", tostring(CONST.DELAY_AFTER_TP_VEND_MS),   "Timer", "ssp_tp_vend_ms")
-    ui:addInputInt("Delay Masukin Seed Vend (ms)",tostring(State.cfg.insert_vend_ms), "ms", tostring(CONST.DELAY_INSERT_SEED_VEND_MS),"Timer", "ssp_insert_vend_ms")
-    ui:addInputInt("Delay Cek Seed Berikut (ms)", tostring(State.cfg.next_seed_ms),   "ms", tostring(CONST.DELAY_CHECK_NEXT_SEED_MS), "Timer", "ssp_next_seed_ms")
-    ui:addButton("Reset Delay ke Default", "ssp_reset_delays")
-    jsonPayload = ui:generateJSON()
-  else
-    local okJson, jsonMod = pcall(require, "json")
-    if not okJson or not jsonMod or type(jsonMod.encode) ~= "function" then
-      notify("`4UserInterface & modul json tidak tersedia.")
+    local okBuild, builtJson = pcall(function()
+      local ui = UserInterface.new("Auto SSP", "Inventory")
+      ui:addLabelApp("Auto SSP & Vend", "Inventory")
+      ui:addToggleButton("START / STOP AUTO SSP", false, "ssp_start")
+      ui:addToggleButton("START / STOP AUTO VEND", false, "ssp_vend_start")
+      ui:addDivider()
+      ui:addLabel("Rekam Tile Drop Start & End (1-100 / 1-60)")
+      ui:addButton("Record Start (Posisi Sekarang)", "ssp_rec_start")
+      ui:addInputInt("Start X", tostring(State.cfg.start_x), "X1", "1 - 100", "Place", "ssp_start_x")
+      ui:addInputInt("Start Y", tostring(State.cfg.start_y), "Y1", "1 - 60",  "Place", "ssp_start_y")
+      ui:addButton("Record End (Posisi Sekarang)", "ssp_rec_end")
+      ui:addInputInt("End X",   tostring(State.cfg.end_x),   "X2", "1 - 100", "Place", "ssp_end_x")
+      ui:addInputInt("End Y",   tostring(State.cfg.end_y),   "Y2", "1 - 60",  "Place", "ssp_end_y")
+      ui:addDivider()
+      ui:addLabel("Rekam Tile Drop Saat Vend Full (1-100 / 1-60)")
+      ui:addButton("Record Vend Drop Start (Posisi Sekarang)", "ssp_rec_vend_drop_start")
+      ui:addInputInt("Vend Drop Start X", tostring(State.cfg.vend_drop_start_x), "VX1", "1 - 100", "Place", "ssp_vend_drop_start_x")
+      ui:addInputInt("Vend Drop Start Y", tostring(State.cfg.vend_drop_start_y), "VY1", "1 - 60",  "Place", "ssp_vend_drop_start_y")
+      ui:addButton("Record Vend Drop End (Posisi Sekarang)", "ssp_rec_vend_drop_end")
+      ui:addInputInt("Vend Drop End X",   tostring(State.cfg.vend_drop_end_x),   "VX2", "1 - 100", "Place", "ssp_vend_drop_end_x")
+      ui:addInputInt("Vend Drop End Y",   tostring(State.cfg.vend_drop_end_y),   "VY2", "1 - 60",  "Place", "ssp_vend_drop_end_y")
+      ui:addDivider()
+      ui:addLabel("Setting Delay (ms)")
+      ui:addInputInt("Delay Buka SSP (ms)",         tostring(State.cfg.consume_ms),     "ms", tostring(CONST.DELAY_CONSUME_SSP_MS),     "Timer", "ssp_consume_ms")
+      ui:addInputInt("Delay TP Tile Drop (ms)",     tostring(State.cfg.tp_drop_ms),     "ms", tostring(CONST.DELAY_AFTER_TP_DROP_MS),   "Timer", "ssp_tp_drop_ms")
+      ui:addInputInt("Delay Drop 200 Seed (ms)",    tostring(State.cfg.drop_ms),        "ms", tostring(CONST.DELAY_AFTER_DROP_SEED_MS), "Timer", "ssp_drop_ms")
+      ui:addInputInt("Delay Pindah Tile Penuh (ms)",tostring(State.cfg.switch_tile_ms), "ms", tostring(CONST.DELAY_SWITCH_FULL_TILE_MS),"Timer", "ssp_switch_tile_ms")
+      ui:addInputInt("Delay TP ke Vend (ms)",       tostring(State.cfg.tp_vend_ms),     "ms", tostring(CONST.DELAY_AFTER_TP_VEND_MS),   "Timer", "ssp_tp_vend_ms")
+      ui:addInputInt("Delay Masukin Seed Vend (ms)",tostring(State.cfg.insert_vend_ms), "ms", tostring(CONST.DELAY_INSERT_SEED_VEND_MS),"Timer", "ssp_insert_vend_ms")
+      ui:addInputInt("Delay Cek Seed Berikut (ms)", tostring(State.cfg.next_seed_ms),   "ms", tostring(CONST.DELAY_CHECK_NEXT_SEED_MS), "Timer", "ssp_next_seed_ms")
+      ui:addButton("Reset Delay ke Default", "ssp_reset_delays")
+      return ui:generateJSON()
+    end)
+    if okBuild and type(builtJson) == "string" and #builtJson > 0 then
+      jsonPayload = builtJson
+      uiSource = "UserInterface"
+    else
+      logErr("UI", "UserInterface build/generateJSON gagal: " .. tostring(builtJson) .. " — mencoba fallback json")
+    end
+  end
+
+  if not jsonPayload then
+    local enc, encErr = encodeMenuWithJsonModule()
+    if not enc then
+      logErr("UI", "Fallback JSON gagal: " .. tostring(encErr))
+      notify("`4Gagal buat menu UI: " .. tostring(encErr))
       return false
     end
-    jsonPayload = jsonMod:encode({
-      sub_name = "Auto SSP",
-      icon = "Inventory",
-      menu = {
-        { type = "label", text = "AUTO SSP & VEND" },
-        { type = "toggle_button", text = "START / STOP AUTO SSP",  default = false, alias = "ssp_start" },
-        { type = "toggle_button", text = "START / STOP AUTO VEND", default = false, alias = "ssp_vend_start" },
-        { type = "button", text = "Record Start", alias = "ssp_rec_start" },
-        { type = "input_int", text = "Start X", default = tostring(State.cfg.start_x), alias = "ssp_start_x" },
-        { type = "input_int", text = "Start Y", default = tostring(State.cfg.start_y), alias = "ssp_start_y" },
-        { type = "button", text = "Record End", alias = "ssp_rec_end" },
-        { type = "input_int", text = "End X", default = tostring(State.cfg.end_x), alias = "ssp_end_x" },
-        { type = "input_int", text = "End Y", default = tostring(State.cfg.end_y), alias = "ssp_end_y" },
-      },
-    })
+    jsonPayload = enc
+    uiSource = "json"
   end
 
-  local ok, err = pcall(function()
-    GL.addCategory("Auto SSP", "Inventory")
-    GL.addIntoModule(jsonPayload, "Auto SSP")
-  end)
-  if not ok then
-    notify("`4Gagal daftar UI: " .. tostring(err))
+  local okCat, errCat = pcall(GL.addCategory, "Auto SSP", "Inventory")
+  if not okCat then
+    logErr("UI", "addCategory('Auto SSP', 'Inventory') gagal: " .. tostring(errCat))
+    notify("`4addCategory gagal: " .. tostring(errCat))
     return false
   end
+
+  local okMod, errMod = pcall(GL.addIntoModule, jsonPayload, "Auto SSP")
+  if not okMod then
+    logErr("UI", "addIntoModule gagal (source=" .. uiSource .. ", len=" .. #jsonPayload .. "): " .. tostring(errMod))
+    notify("`4addIntoModule gagal: " .. tostring(errMod))
+    return false
+  end
+
+  logDebug("UI", "Menu UI terdaftar OK (source=" .. uiSource .. ", len=" .. #jsonPayload .. ")")
   return true
 end
 
@@ -974,18 +1136,37 @@ end
 
 local function hasRequiredApi()
   local required = { "log", "getLocal", "getInventory", "getObjectList", "findPath", "sendPacket", "sendPacketRaw", "addHook", "sleep" }
+  local missing = {}
   for _, name in ipairs(required) do
     if type(GL[name]) ~= "function" then
-      notify("`4API tidak ditemukan: " .. name)
-      return false
+      missing[#missing + 1] = name .. "(" .. type(GL[name]) .. ")"
     end
   end
+  if #missing > 0 then
+    local msg = "API wajib tidak ditemukan: " .. table.concat(missing, ", ")
+    logErr("INIT", msg)
+    notify("`4" .. msg)
+    return false
+  end
+  logDebug("INIT", "Semua API wajib tersedia")
   return true
 end
 
 if hasRequiredApi() then
-  GL.addHook(onVariant, "onvariant")
-  pcall(GL.addHook, UI.onValue, "onvalue")
+  local okVar, errVar = pcall(GL.addHook, onVariant, "onvariant")
+  if okVar then
+    logDebug("HOOK", "Hook 'onvariant' terdaftar")
+  else
+    logErr("HOOK", "Gagal daftar hook 'onvariant': " .. tostring(errVar))
+  end
+
+  local okVal, errVal = pcall(GL.addHook, UI.onValue, "onvalue")
+  if okVal then
+    logDebug("HOOK", "Hook 'onvalue' terdaftar")
+  else
+    logWarn("HOOK", "Gagal daftar hook 'onvalue' (" .. tostring(errVal) .. "), fallback ke global OnValue")
+  end
+
   OnValue = UI.onValue
   onValue = UI.onValue
   UI.register()
